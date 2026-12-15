@@ -4,7 +4,7 @@ Golf analytics, field-strength adjusted strokes-gained skill ratings, Major cham
 
 Built as a **hybrid single-repo** combining:
 - **`pinhigh/` (R package):** Clean `piggyback` + `arrow` Parquet loaders (`load_round_scores()`, `load_swing_cv()`), field-strength adjusted strokes-gained skill ratings (`calculate_golf_skill()`), and course-fit modeling helpers.
-- **`src/pinhigh_py/` + `scripts/` (Python):** Tour leaderboard/strokes-gained ingestion, RTX 5070 broadcast swing-pose CV (tempo ratio, X-factor shoulder-hip coil, head stability, spine angle), and `gemini-decision-1` shot-context tagging (driver vs iron vs putt, tee/fairway/rough/bunker, camera angle).
+- **`src/pinhigh_py/` + `scripts/` (Python):** Tour leaderboard/strokes-gained ingestion, RTX 5070 broadcast swing-pose CV (tempo ratio, X-factor shoulder-hip coil, head stability, spine angle), and `gemini-decision-2` shot-context tagging (driver vs iron vs putt, tee/fairway/rough/bunker, camera angle).
 - **`pinhighdata/`:** Local Parquet lake (gitignored; synced via GitHub Releases & Google Drive `fptpost@gmail.com`).
 
 ## Quick Start
