@@ -1,0 +1,163 @@
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from pinhigh_py import (
+    canon_player_name,
+    clean_espn_rounds,
+    fit_hier_ridge_snapshot,
+    predict_twoball_3way,
+    simulate_tournament_dh,
+)
+
+
+def _synthetic_rounds() -> pd.DataFrame:
+    """Deterministic multi-tour fixture with bridge players, debutants, and a WD partial round."""
+    rng = np.random.default_rng(7)
+    rows = []
+    # Latent skill (lower = better)
+    pga_players = {f"pga_{i}": -1.8 + 0.45 * i for i in range(8)}
+    eur_players = {f"eur_{i}": -0.8 + 0.45 * i for i in range(8)}
+    liv_players = {f"liv_{i}": -1.2 + 0.45 * i for i in range(6)}
+    all_skill = {**pga_players, **eur_players, **liv_players}
+
+    def add_event(eid, tour, course, par, sdate, roster, n_rounds=4):
+        for rn in range(1, n_rounds + 1):
+            for p in roster:
+                rows.append(
+                    {
+                        "tour": tour,
+                        "season": pd.Timestamp(sdate).year,
+                        "event_id": eid,
+                        "event_name": f"Event {eid}",
+                        "course_name": course,
+                        "course_par": float(par),
+                        "start_date": sdate,
+                        "player_id": p,
+                        "player_name": p,
+                        "round_num": rn,
+                        "strokes": float(np.clip(np.rint(par + all_skill[p] + rng.normal(0, 2.2)), 58, 90)),
+                        "finish_pos": 10.0,
+                        "pos_txt": "T10",
+                        "made_cut": 1,
+                    }
+                )
+
+    for w in range(8):
+        dt = (pd.Timestamp("2024-01-04") + pd.Timedelta(days=14 * w)).strftime("%Y-%m-%d")
+        add_event(f"P{w}", "pga", "CourseA" if w % 2 == 0 else "CourseB", 72, dt, list(pga_players.keys()))
+        add_event(f"E{w}", "eur", "CourseE", 71, dt, list(eur_players.keys()))
+        add_event(f"L{w}", "liv", "CourseL", 70, dt, list(liv_players.keys()), n_rounds=3)
+    # Bridge Major linking all 3 tours
+    bridge_roster = list(pga_players.keys())[:4] + list(eur_players.keys())[:4] + list(liv_players.keys())[:4]
+    add_event("MAJ1", "pga", "Augusta", 72, "2024-04-11", bridge_roster)
+
+    # Incomplete WD partial round + playoff round 5 (must be dropped by clean_espn_rounds)
+    rows.append(
+        {
+            "tour": "pga", "season": 2024, "event_id": "P0", "event_name": "Event P0",
+            "course_name": "CourseA", "course_par": 72.0, "start_date": "2024-01-04",
+            "player_id": "wd_p", "player_name": "WD Player", "round_num": 2,
+            "strokes": 52.0, "finish_pos": np.nan, "pos_txt": "-", "made_cut": 0,
+        }
+    )
+    rows.append(
+        {
+            "tour": "pga", "season": 2024, "event_id": "P0", "event_name": "Event P0",
+            "course_name": "CourseA", "course_par": 72.0, "start_date": "2024-01-04",
+            "player_id": "po_p", "player_name": "PO Player", "round_num": 5,
+            "strokes": 68.0, "finish_pos": 1.0, "pos_txt": "1", "made_cut": 1,
+        }
+    )
+    # Future rounds on/after cutoff for causality test
+    add_event("FUT1", "pga", "CourseA", 72, "2024-06-01", list(pga_players.keys()))
+    return pd.DataFrame(rows)
+
+
+def test_clean_and_canon_names():
+    df = _synthetic_rounds()
+    cl = clean_espn_rounds(df)
+    assert (cl["round_num"] <= 4).all()
+    assert "wd_p" not in set(cl["player_id"])
+    assert canon_player_name("Nicolai Højgaard") == "nicolai hojgaard"
+    assert canon_player_name("JT Poston") == "j t poston"
+    assert canon_player_name("Cameron Davis") == "cam davis"
+
+
+def test_strict_causality_future_mutation():
+    df = _synthetic_rounds()
+    st1 = fit_hier_ridge_snapshot(df, "2024-06-01")
+    df_mut = df.copy()
+    fut = df_mut["start_date"] >= "2024-06-01"
+    df_mut.loc[fut, "strokes"] = 90.0
+    st2 = fit_hier_ridge_snapshot(df_mut, "2024-06-01")
+    for k in st1.theta_fast:
+        assert abs(st1.theta_fast[k] - st2.theta_fast[k]) == 0.0
+    assert st1.theta_fast["pga 0"] < st1.theta_fast["pga 7"]
+
+
+def test_twoball_symmetry_and_physics():
+    st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")
+    for rn in (1, 2, 3, 4):
+        p_ab = predict_twoball_3way(st, "pga_0", "pga_6", rn, tour="pga", course_name="CourseA")
+        p_ba = predict_twoball_3way(st, "pga_6", "pga_0", rn, tour="pga", course_name="CourseA")
+        assert abs(sum(p_ab) - 1.0) < 1e-12
+        assert abs(p_ab[0] - p_ba[2]) < 1e-12
+        assert abs(p_ab[1] - p_ba[1]) < 1e-12
+        assert abs(p_ab[2] - p_ba[0]) < 1e-12
+        assert p_ab[0] > p_ab[2]
+
+    # R3/R4 post-cut Bayesian slope compresses favorite margin vs R1
+    p_r1 = predict_twoball_3way(st, "pga_0", "pga_6", 1, tour="pga", course_name="CourseA")
+    p_r4 = predict_twoball_3way(st, "pga_0", "pga_6", 4, tour="pga", course_name="CourseA")
+    assert p_r1[0] > p_r4[0]
+
+    # R1 rust penalizes rusty player vs sharp player; R4 ignores gap
+    p_sharp = predict_twoball_3way(st, "pga_2", "pga_2", 1, gap_days_a=7, gap_days_b=60)
+    assert p_sharp[0] > p_sharp[2]
+    p_r4_eq = predict_twoball_3way(st, "pga_2", "pga_2", 4, gap_days_a=7, gap_days_b=60)
+    assert abs(p_r4_eq[0] - p_r4_eq[2]) < 1e-12
+
+    # Unknown debutant / course cold-start safety
+    p_unk = predict_twoball_3way(st, "brand_new_guy", "pga_0", 1, course_name="NewCourse")
+    assert np.all(np.isfinite(p_unk)) and p_unk[2] > p_unk[0]
+
+    # Major rough/links variance boost lowers Tie prob cleanly vs regular tour
+    p_reg = predict_twoball_3way(st, "pga_2", "pga_2", 3, course_name="CourseA", event_name="Regular PGA Event")
+    p_uso = predict_twoball_3way(st, "pga_2", "pga_2", 3, course_name="CourseA", event_name="U.S. Open")
+    assert p_uso[1] < p_reg[1]
+
+    # Market-Anchored WINNER inversion preserves exact swap symmetry and maps higher p_win to better mu
+    from pinhigh_py.hier_ridge import invert_winner_odds_to_mu
+    w_probs = {f"pga_{i}": 0.25 / (i + 1.5) for i in range(8)}
+    w_probs.update({f"eur_{i}": 0.12 / (i + 2.0) for i in range(8)})
+    mkt_mu = invert_winner_odds_to_mu(st, w_probs, tour="pga", course_name="CourseA")
+    assert mkt_mu["pga 0"] < mkt_mu["pga 7"]
+    pm_ab = predict_twoball_3way(st, "pga_0", "pga_6", 3, market_mu=mkt_mu, market_weight=0.50)
+    pm_ba = predict_twoball_3way(st, "pga_6", "pga_0", 3, market_mu=mkt_mu, market_weight=0.50)
+    assert abs(pm_ab[0] - pm_ba[2]) < 1e-12
+    assert abs(pm_ab[1] - pm_ba[1]) < 1e-12
+
+
+def test_dead_heat_mc_invariants():
+    st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")
+    field = [f"pga_{i}" for i in range(8)] + [f"eur_{i}" for i in range(4)]
+    w = simulate_tournament_dh(st, field, top_k=1, n_sim=2000, seed=11)
+    assert abs(w["p_dh"].sum() - 1.0) < 1e-4
+    t5 = simulate_tournament_dh(st, field, top_k=5, n_sim=2000, seed=11)
+    assert abs(t5["p_dh"].sum() - 5.0) < 1e-3
+    assert t5["p_dh"].between(0.0, 1.0).all()
+
+
+def test_real_espn_lake_e2e():
+    lake = Path(r"C:\dev\local_odds_cache\golf\espn_golf_rounds_2022_2026.parquet")
+    if not lake.exists():
+        pytest.skip("local ESPN golf lake absent")
+    df = pd.read_parquet(lake)
+    st = fit_hier_ridge_snapshot(df, "2025-01-01")
+    top = st.ranking_frame().head(10)["player"].tolist()
+    assert "scottie scheffler" in top
+    assert "rory mcilroy" in top
+    assert "xander schauffele" in top

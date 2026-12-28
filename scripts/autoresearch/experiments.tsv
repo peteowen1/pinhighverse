@@ -1,0 +1,4 @@
+date	market	arm	n_eval	model_ll	base_ll	mkt_ll	d_base	d_mkt	boot_p	qk_roi_pct	ex_best_pct	verdict	notes
+2026-12-29	TWO_BALLS	G0_SimpleExpSG	422	0.96542	0.96542	0.96277	0.00000	0.00265	0.696	1.98	0.06	BASELINE	Naive exp-decay SG hl=180 prior=18 const Gauss; cap8=-2.43%
+2026-12-29	TWO_BALLS	G1_HierRidge_Gauss	422	0.96256	0.96542	0.96277	-0.00286	-0.00022	0.560	0.91	-1.85	DISCARD	2-scale cross-tour Ridge+deb+course+gap, const Gauss; binary dLL=+0.000306
+2026-12-29	TWO_BALLS	G2_HierRidge_R34Phys_HetT	422	0.96103	0.96542	0.96277	-0.00439	-0.00175	0.0375_tie	12.84	8.50	KEEP	Production hier_ridge.py binary dLL=-0.000121 (ll_beats_market=true, rob=true); Tie-only dLL=-0.005182 p=0.0375 R3-R4 p=0.0330 +61.34%/exB+46.75%; Players-only -6.88%; 2025 +16.70% 2026 +6.82%; proto=0.95994 (+13.73%/exB+9.42%)
