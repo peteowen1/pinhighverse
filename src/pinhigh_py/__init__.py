@@ -5,6 +5,7 @@ from .hier_ridge import (
     canon_player_name,
     clean_espn_rounds,
     fit_hier_ridge_snapshot,
+    invert_winner_odds_to_mu,
     predict_twoball_3way,
     simulate_tournament_dh,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "canon_player_name",
     "clean_espn_rounds",
     "fit_hier_ridge_snapshot",
+    "invert_winner_odds_to_mu",
     "predict_twoball_3way",
     "simulate_tournament_dh",
 ]

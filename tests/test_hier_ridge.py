@@ -124,6 +124,22 @@ def test_twoball_symmetry_and_physics():
     p_unk = predict_twoball_3way(st, "brand_new_guy", "pga_0", 1, course_name="NewCourse")
     assert np.all(np.isfinite(p_unk)) and p_unk[2] > p_unk[0]
 
+    # Major rough/links variance boost lowers Tie prob cleanly vs regular tour
+    p_reg = predict_twoball_3way(st, "pga_2", "pga_2", 3, course_name="CourseA", event_name="Regular PGA Event")
+    p_uso = predict_twoball_3way(st, "pga_2", "pga_2", 3, course_name="CourseA", event_name="U.S. Open")
+    assert p_uso[1] < p_reg[1]
+
+    # Market-Anchored WINNER inversion preserves exact swap symmetry and maps higher p_win to better mu
+    from pinhigh_py.hier_ridge import invert_winner_odds_to_mu
+    w_probs = {f"pga_{i}": 0.25 / (i + 1.5) for i in range(8)}
+    w_probs.update({f"eur_{i}": 0.12 / (i + 2.0) for i in range(8)})
+    mkt_mu = invert_winner_odds_to_mu(st, w_probs, tour="pga", course_name="CourseA")
+    assert mkt_mu["pga 0"] < mkt_mu["pga 7"]
+    pm_ab = predict_twoball_3way(st, "pga_0", "pga_6", 3, market_mu=mkt_mu, market_weight=0.50)
+    pm_ba = predict_twoball_3way(st, "pga_6", "pga_0", 3, market_mu=mkt_mu, market_weight=0.50)
+    assert abs(pm_ab[0] - pm_ba[2]) < 1e-12
+    assert abs(pm_ab[1] - pm_ba[1]) < 1e-12
+
 
 def test_dead_heat_mc_invariants():
     st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")

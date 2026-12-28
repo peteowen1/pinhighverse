@@ -100,6 +100,10 @@ class HierRidgeConfig:
     oos_var_inflation: float = 1.0378
     # Reference baseline mean log_gap (2023-2024 TUNE) for 72h simulator centering
     ref_log_gap: float = 2.60
+    # Strictly pre-2025 (2022-2024) Major brutal-rough / links-wind log-SD boosts:
+    # US Open mean round SD = 3.183 vs regular 2.918 (+0.0869); The Open = 3.169 (+0.0825).
+    us_open_log_sd_boost: float = 0.0869
+    the_open_log_sd_boost: float = 0.0825
 
     @property
     def df_diff(self) -> float:
@@ -305,6 +309,50 @@ def _player_t_scale(
     return float(np.exp(np.clip(np.dot(cfg.log_sig_weights, vec), 0.4, 2.0)))
 
 
+def _major_sd_multiplier(cfg: HierRidgeConfig, event_name: str | None) -> float:
+    n = str(event_name or "").lower()
+    if "u.s. open" in n or "us open" in n:
+        return float(np.exp(cfg.us_open_log_sd_boost))
+    if "the open" in n or "open championship" in n:
+        return float(np.exp(cfg.the_open_log_sd_boost))
+    return 1.0
+
+
+def invert_winner_odds_to_mu(
+    state: HierRidgeState,
+    winner_fair_probs: dict[str, float],
+    tour: str = "pga",
+    course_name: str | None = None,
+    min_players: int = 15,
+) -> dict[str, float]:
+    """Invert pre-tournament Betfair WINNER fair probabilities into market-implied skill offsets.
+
+    Maps ``-log(p_win)`` linearly to the exact field mean & SD of ``state.expected_score_rel``
+    across the observed players (lower ``mu`` = stronger golfer). Strictly zero-leakage when fed
+    pre-Round-1 ``WINNER`` prices.
+    """
+    tour_l = str(tour).lower()
+    canon_probs: dict[str, float] = {}
+    for k, v in (winner_fair_probs or {}).items():
+        try:
+            vf = float(v)
+        except Exception:
+            continue
+        if np.isfinite(vf) and vf > 1e-4:
+            canon_probs[canon_player_name(k)] = vf
+    if len(canon_probs) < min_players:
+        return {}
+    players = list(canon_probs.keys())
+    raw_mu = np.array([state.expected_score_rel(p, tour_l, course_name)[0] for p in players], dtype=np.float64)
+    lp = np.log(np.array([canon_probs[p] for p in players], dtype=np.float64))
+    lp_sd = float(np.std(lp))
+    mu_sd = float(np.std(raw_mu))
+    if lp_sd < 1e-6 or mu_sd < 1e-6:
+        return {}
+    mu_mkt = float(np.mean(raw_mu)) - (lp - float(np.mean(lp))) / max(0.2, lp_sd) * max(0.3, mu_sd)
+    return {players[i]: float(mu_mkt[i]) for i in range(len(players))}
+
+
 def predict_twoball_3way(
     state: HierRidgeState,
     player_a: str,
@@ -318,6 +366,9 @@ def predict_twoball_3way(
     behind_lead_a: float = 0.0,
     behind_lead_b: float = 0.0,
     event_date: str | pd.Timestamp | None = None,
+    event_name: str | None = None,
+    market_mu: dict[str, float] | None = None,
+    market_weight: float = 0.50,
 ) -> tuple[float, float, float]:
     """Return exact swap-symmetric ``(p_a_win, p_tie, p_b_win)`` for a 3-way round 2-ball."""
     cfg = state.config
@@ -327,6 +378,14 @@ def predict_twoball_3way(
 
     th_a, en_a, psd_a = state.expected_score_rel(player_a, tour_l, course_name)
     th_b, en_b, psd_b = state.expected_score_rel(player_b, tour_l, course_name)
+    if market_mu and market_weight > 0.0:
+        pa_k = player_a if player_a in market_mu else canon_player_name(player_a)
+        pb_k = player_b if player_b in market_mu else canon_player_name(player_b)
+        if pa_k in market_mu and pb_k in market_mu:
+            w_m = float(np.clip(market_weight, 0.0, 1.0))
+            th_a = (1.0 - w_m) * th_a + w_m * float(market_mu[pa_k])
+            th_b = (1.0 - w_m) * th_b + w_m * float(market_mu[pb_k])
+
     ga = state.gap_days(player_a, ev_dt) if gap_days_a is None else float(np.clip(gap_days_a, 0.0, 120.0))
     gb = state.gap_days(player_b, ev_dt) if gap_days_b is None else float(np.clip(gap_days_b, 0.0, 120.0))
 
@@ -334,8 +393,9 @@ def predict_twoball_3way(
         np.log1p(ga) - np.log1p(gb)
     )
     pc_sd = state.course_sd_eb.get(course_name or "", cfg.course_sd_prior)
-    sa = _player_t_scale(cfg, tour_l, rn, course_par, pc_sd, psd_a, th_a, en_a, behind_lead_a)
-    sb = _player_t_scale(cfg, tour_l, rn, course_par, pc_sd, psd_b, th_b, en_b, behind_lead_b)
+    m_mult = _major_sd_multiplier(cfg, event_name)
+    sa = _player_t_scale(cfg, tour_l, rn, course_par, pc_sd, psd_a, th_a, en_a, behind_lead_a) * m_mult
+    sb = _player_t_scale(cfg, tour_l, rn, course_par, pc_sd, psd_b, th_b, en_b, behind_lead_b) * m_mult
 
     df_s = cfg.df_single
     df_d = cfg.df_diff
