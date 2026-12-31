@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-TOUR_ORDER = ("pga", "eur", "liv")
+TOUR_ORDER = ("pga", "eur", "liv", "ntw")
 TOUR_TO_CODE = {t: i for i, t in enumerate(TOUR_ORDER)}
 
 _PLAYER_ALIASES: dict[str, str] = {
@@ -80,6 +80,19 @@ def clean_espn_rounds(rounds: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values(["sdate", "event_id", "round_num", "player_id"]).reset_index(drop=True)
 
 
+def load_rounds_with_ntw(base_rounds: pd.DataFrame, ntw_rounds_path: str | object) -> pd.DataFrame:
+    """Append Korn Ferry Tour (``ntw``) rounds if the local Parquet exists (4-tour bridge, D-05)."""
+    from pathlib import Path
+
+    p = Path(str(ntw_rounds_path))
+    base = clean_espn_rounds(base_rounds) if "score_rel" not in base_rounds.columns or "pnorm" not in base_rounds.columns else base_rounds
+    if not p.exists():
+        return base
+    ntw = clean_espn_rounds(pd.read_parquet(p))
+    cols = [c for c in base.columns if c in ntw.columns]
+    return pd.concat([base[cols], ntw[cols]], ignore_index=True)
+
+
 @dataclass(frozen=True)
 class HierRidgeConfig:
     """Frozen pre-holdout (2022-2024) parameters for cross-tour Golf Ridge + Student-t physics."""
@@ -100,8 +113,16 @@ class HierRidgeConfig:
         default_factory=lambda: {1: 1.00, 2: 1.00, 3: 0.8255, 4: 0.8111}
     )
     gap_by_round: dict[int, float] = field(
-        default_factory=lambda: {1: 0.1103, 2: 0.0907, 3: 0.0, 4: 0.0}
+        default_factory=lambda: {1: 0.20, 2: 0.20, 3: 0.0, 4: 0.0}
     )
+    # Korn Ferry Tour (ntw) lower-tier cross-tour Ridge observation weight (D-05, 2023-2024 TUNE)
+    ntw_weight: float = 0.70
+    # Causal R1->R2 Empirical Bayes within-tournament updating (D-05, 2023->2024 OOS R2 RMSE -0.0226):
+    # w_r2(eff_n) = tau_r2^2 / (tau_r2^2 + eb_r2_rd_var), tau_r2^2 = base^2 + ep^2 / (eff_n + k)
+    eb_r2_tau_base: float = 0.45
+    eb_r2_tau_ep: float = 2.80
+    eb_r2_tau_ep_k: float = 4.0
+    eb_r2_rd_var: float = 8.0
     # Exact pre-holdout (2023-2024 HIER OOS) Student-t log_sig MLE weights:
     # [int, is_eur, is_liv, is_R34, par-71, pc_sd-2.90, p_sd_eb-2.85,
     #  clip(theta,-2.5,2.5), log1p(eff_n)-3.5, R4_beh_prev/10]
@@ -136,6 +157,10 @@ class HierRidgeConfig:
     sim_sd_mult: float = 1.06
     sim_r34_sd_mult: float = 0.97
     sim_mc_laplace_prior: float = 0.25
+    # D-05 (2023-2024 TUNE + locked 2025-2026 TOP_5/10/20 p=0.004-0.014): heavy-tailed Skew-t
+    # per-round shocks (variance-normalized chisquare scale mixture) & updated R1/R2 rust coef.
+    sim_t_df: float | None = 14.0
+    sim_gap_coef: float = 0.20
 
     @property
     def df_diff(self) -> float:
@@ -247,8 +272,10 @@ def fit_hier_ridge_snapshot(
     y = hist["score_rel"].to_numpy(dtype=np.float64)
     ages = np.maximum(0.0, (cutoff - hist["sdate"]).dt.days.to_numpy(dtype=np.float64))
     tcode = hist["tour"].map(lambda t: TOUR_TO_CODE.get(str(t).lower(), 0)).to_numpy(dtype=np.int32)
+    ntw_code = TOUR_TO_CODE["ntw"]
+    tour_wt = np.where(tcode == ntw_code, cfg.ntw_weight, 1.0)
 
-    ws = np.power(0.5, ages / cfg.slow_hl_days)
+    ws = np.power(0.5, ages / cfg.slow_hl_days) * tour_wt
     tw = np.zeros((n_p, len(TOUR_ORDER)), dtype=np.float64)
     np.add.at(tw, (p_codes, tcode), ws)
 
@@ -262,7 +289,7 @@ def fit_hier_ridge_snapshot(
     mu_p = np.where(dtw > 0, (tw @ t_mu) / np.maximum(dtw, 1e-9), 0.0)
     th_s, en_s, al_s = _solve_ridge_als(y, p_codes, r_codes, ws, cfg.slow_lam, n_p, n_r, mu_p=mu_p, init_theta=th0)
 
-    wf = np.power(0.5, ages / cfg.fast_hl_days)
+    wf = np.power(0.5, ages / cfg.fast_hl_days) * tour_wt
     th_f, _, _ = _solve_ridge_als(y, p_codes, r_codes, wf, cfg.fast_lam, n_p, n_r, mu_p=th_s, init_theta=th_s)
 
     # Historical residuals strictly < cutoff for volatility & course-history EB
@@ -401,8 +428,15 @@ def predict_twoball_3way(
     event_name: str | None = None,
     market_mu: dict[str, float] | None = None,
     market_weight: float = 0.50,
+    r1_res_a: float | None = None,
+    r1_res_b: float | None = None,
 ) -> tuple[float, float, float]:
-    """Return exact swap-symmetric ``(p_a_win, p_tie, p_b_win)`` for a 3-way round 2-ball."""
+    """Return exact swap-symmetric ``(p_a_win, p_tie, p_b_win)`` for a 3-way round 2-ball.
+
+    When ``round_num == 2`` and both players' strictly completed R1 residuals
+    (``r1_res = (score_rel - field_mean_score_rel) - (theta - field_mean_theta)``) are supplied,
+    applies a causal Empirical Bayes within-tournament skill update weighted by ``eff_n``.
+    """
     cfg = state.config
     tour_l = str(tour).lower()
     rn = int(round_num)
@@ -417,6 +451,18 @@ def predict_twoball_3way(
             w_m = float(np.clip(market_weight, 0.0, 1.0))
             th_a = (1.0 - w_m) * th_a + w_m * float(market_mu[pa_k])
             th_b = (1.0 - w_m) * th_b + w_m * float(market_mu[pb_k])
+
+    if (
+        rn == 2
+        and r1_res_a is not None
+        and r1_res_b is not None
+        and np.isfinite(float(r1_res_a))
+        and np.isfinite(float(r1_res_b))
+    ):
+        t2_a = cfg.eb_r2_tau_base ** 2 + (cfg.eb_r2_tau_ep ** 2) / (max(en_a, 0.0) + cfg.eb_r2_tau_ep_k)
+        t2_b = cfg.eb_r2_tau_base ** 2 + (cfg.eb_r2_tau_ep ** 2) / (max(en_b, 0.0) + cfg.eb_r2_tau_ep_k)
+        th_a += (t2_a / (t2_a + cfg.eb_r2_rd_var)) * float(r1_res_a)
+        th_b += (t2_b / (t2_b + cfg.eb_r2_rd_var)) * float(r1_res_b)
 
     ga = state.gap_days(player_a, ev_dt) if gap_days_a is None else float(np.clip(gap_days_a, 0.0, 120.0))
     gb = state.gap_days(player_b, ev_dt) if gap_days_b is None else float(np.clip(gap_days_b, 0.0, 120.0))
@@ -476,17 +522,23 @@ def _sample_skew_normal_f32(
     rng: np.random.Generator,
     shape: tuple[int, int],
     alpha: float,
+    t_df: float | None = None,
 ) -> np.ndarray:
-    """Zero-mean, unit-variance Azzalini skew-normal draws in vectorized float32."""
+    """Zero-mean, unit-variance Azzalini skew-normal (or variance-normalized skew-t) draws in float32."""
     if abs(alpha) < 1e-6:
-        return rng.standard_normal(size=shape, dtype=np.float32)
-    delta = np.float32(alpha / np.sqrt(1.0 + alpha * alpha))
-    c2 = np.float32(np.sqrt(1.0 - float(delta) ** 2))
-    mean = np.float32(float(delta) * np.sqrt(2.0 / np.pi))
-    inv_sd = np.float32(1.0 / np.sqrt(1.0 - 2.0 * float(delta) ** 2 / np.pi))
-    u0 = np.abs(rng.standard_normal(size=shape, dtype=np.float32))
-    u1 = rng.standard_normal(size=shape, dtype=np.float32)
-    return (delta * u0 + c2 * u1 - mean) * inv_sd
+        z = rng.standard_normal(size=shape, dtype=np.float32)
+    else:
+        delta = np.float32(alpha / np.sqrt(1.0 + alpha * alpha))
+        c2 = np.float32(np.sqrt(1.0 - float(delta) ** 2))
+        mean = np.float32(float(delta) * np.sqrt(2.0 / np.pi))
+        inv_sd = np.float32(1.0 / np.sqrt(1.0 - 2.0 * float(delta) ** 2 / np.pi))
+        u0 = np.abs(rng.standard_normal(size=shape, dtype=np.float32))
+        u1 = rng.standard_normal(size=shape, dtype=np.float32)
+        z = (delta * u0 + c2 * u1 - mean) * inv_sd
+    if t_df is not None and t_df > 2.5:
+        g = rng.chisquare(df=float(t_df), size=shape).astype(np.float32)
+        z = z * np.sqrt(np.float32(float(t_df) - 2.0) / np.maximum(g, np.float32(0.1)))
+    return z
 
 
 def simulate_tournament_dh(
@@ -570,12 +622,13 @@ def simulate_tournament_dh(
 
     z_u = rng.standard_normal(size=(n_sim, n_pl), dtype=np.float32) * tau_u[None, :]
     alpha = float(cfg.sim_skew_alpha)
-    e1 = _sample_skew_normal_f32(rng, (n_sim, n_pl), alpha) * sd12[None, :]
-    e2 = _sample_skew_normal_f32(rng, (n_sim, n_pl), alpha) * sd12[None, :]
-    e_rem = [_sample_skew_normal_f32(rng, (n_sim, n_pl), alpha) * sd34[None, :] for _ in range(nr - 2)]
+    t_df = cfg.sim_t_df
+    e1 = _sample_skew_normal_f32(rng, (n_sim, n_pl), alpha, t_df=t_df) * sd12[None, :]
+    e2 = _sample_skew_normal_f32(rng, (n_sim, n_pl), alpha, t_df=t_df) * sd12[None, :]
+    e_rem = [_sample_skew_normal_f32(rng, (n_sim, n_pl), alpha, t_df=t_df) * sd34[None, :] for _ in range(nr - 2)]
 
     def _run_sim(mu_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        mu_r12 = mu_vec + np.float32(0.10) * (log_gap - np.float32(cfg.ref_log_gap))
+        mu_r12 = mu_vec + np.float32(cfg.sim_gap_coef) * (log_gap - np.float32(cfg.ref_log_gap))
         s12 = np.rint(mu_r12[None, :] + z_u + e1) + np.rint(mu_r12[None, :] + z_u + e2)
         if cs is None:
             made_m = np.ones((n_sim, n_pl), dtype=bool)
