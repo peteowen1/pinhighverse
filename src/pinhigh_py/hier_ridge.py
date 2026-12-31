@@ -25,6 +25,27 @@ _PLAYER_ALIASES: dict[str, str] = {
     "matthew fitzpatrick": "matt fitzpatrick",
     "alex noren": "alexander noren",
     "ben an": "byeong hun an",
+    "samuel stevens": "sam stevens",
+    "kris ventura": "kristoffer ventura",
+    "richard hoey": "rico hoey",
+    "matthias schmid": "matti schmid",
+    "dan brown": "daniel brown",
+    "frankie capan": "frankie capan iii",
+    "kyoung hoon lee": "k h lee",
+    "alexander frances": "alexander george frances",
+    "toto thimba jnr": "toto thimba jr",
+    "andres german gallegos": "andres gallegos",
+    "frederik schott": "freddy schott",
+    "trevor fisher jnr": "trevor fisher jr",
+    "cam smith": "cameron smith",
+    "max kieffer": "maximilian kieffer",
+    "sampson yunhe zheng": "sampson zheng",
+    "m j viljoen": "mj viljoen",
+    "c j du plessis": "cj du plessis",
+    "matthew nesmith": "matt nesmith",
+    "charles reiter": "charlie reiter",
+    "benjamin james": "ben james",
+    "john keefer": "johnny keefer",
 }
 
 
@@ -104,6 +125,17 @@ class HierRidgeConfig:
     # US Open mean round SD = 3.183 vs regular 2.918 (+0.0869); The Open = 3.169 (+0.0825).
     us_open_log_sd_boost: float = 0.0869
     the_open_log_sd_boost: float = 0.0825
+    # Strictly pre-2025 (2023-2024 TUNE, 198 events / 24,078 player-tournaments) 72h/54h
+    # tournament simulator physics: right-skewed Azzalini skew-normal (thin left tail, fat
+    # blow-up right tail), calibrated between-round correlation tau_u(eff_n), heteroscedastic
+    # per-player scale multipliers, and mild Laplace floor to eliminate MC zero-hit blowups.
+    sim_skew_alpha: float = 1.5
+    sim_tau_base: float = 0.30
+    sim_tau_ep: float = 1.5
+    sim_tau_ep_k: float = 6.0
+    sim_sd_mult: float = 1.06
+    sim_r34_sd_mult: float = 0.97
+    sim_mc_laplace_prior: float = 0.25
 
     @property
     def df_diff(self) -> float:
@@ -410,6 +442,53 @@ def predict_twoball_3way(
     return float(arr[0]), float(arr[1]), float(arr[2])
 
 
+def infer_tournament_format(
+    tour: str,
+    event_name: str | None = None,
+    n_players: int = 144,
+    season: int | None = None,
+) -> tuple[int, int | None]:
+    """Strictly pre-tournament format inference returning ``(n_rounds, cut_size)``.
+
+    ``cut_size=None`` denotes a no-cut event (LIV, Signature/Playoff limited fields ``<= 82``).
+    LIV switched from 54-hole (3-round) to 72-hole (4-round) stroke play in 2026.
+    """
+    tl = str(tour or "pga").lower()
+    en = str(event_name or "").lower()
+    if tl == "liv":
+        return (4 if (season is not None and int(season) >= 2026) else 3), None
+    if "masters" in en and not any(
+        w in en for w in ("british", "czech", "european", "qatar", "andaluc", "australian")
+    ):
+        return 4, 50
+    if "u.s. open" in en or "us open" in en:
+        return 4, 60
+    if "pga championship" in en and "australian" not in en and "bmw" not in en:
+        return 4, 70
+    if en.strip() == "the open" or "open championship" in en:
+        return 4, 70
+    if int(n_players) <= 82:
+        return 4, None
+    return 4, 65
+
+
+def _sample_skew_normal_f32(
+    rng: np.random.Generator,
+    shape: tuple[int, int],
+    alpha: float,
+) -> np.ndarray:
+    """Zero-mean, unit-variance Azzalini skew-normal draws in vectorized float32."""
+    if abs(alpha) < 1e-6:
+        return rng.standard_normal(size=shape, dtype=np.float32)
+    delta = np.float32(alpha / np.sqrt(1.0 + alpha * alpha))
+    c2 = np.float32(np.sqrt(1.0 - float(delta) ** 2))
+    mean = np.float32(float(delta) * np.sqrt(2.0 / np.pi))
+    inv_sd = np.float32(1.0 / np.sqrt(1.0 - 2.0 * float(delta) ** 2 / np.pi))
+    u0 = np.abs(rng.standard_normal(size=shape, dtype=np.float32))
+    u1 = rng.standard_normal(size=shape, dtype=np.float32)
+    return (delta * u0 + c2 * u1 - mean) * inv_sd
+
+
 def simulate_tournament_dh(
     state: HierRidgeState,
     players: list[str],
@@ -419,46 +498,124 @@ def simulate_tournament_dh(
     n_sim: int = 10000,
     seed: int = 42,
     event_date: str | pd.Timestamp | None = None,
+    *,
+    course_par: float = 72.0,
+    event_name: str | None = None,
+    n_rounds: int | None = None,
+    cut_size: int | None | str = "auto",
+    field_size: int | None = None,
+    winner_fair_probs: dict[str, float] | None = None,
+    market_weight: float = 0.0,
 ) -> pd.DataFrame:
-    """72-hole cut-aware integer Student-t MC returning exact Betfair dead-heat payout shares."""
+    """Cut-aware, format-aware per-round heteroscedastic Skew-Normal MC returning Betfair dead-heat shares.
+
+    Upgrades over v1 (validated strictly on pre-holdout 2023-2024 TUNE, n=198 events / 24,078 rows):
+      - Format & cut rules via ``infer_tournament_format`` (3-round pre-2026 LIV, 4-round 2026+ LIV,
+        no-cut limited-field Signature/Playoff events, Masters 50 / US Open 60 / PGA & Open 70 / reg 65).
+      - Per-player, per-round heteroscedastic scale via ``_player_t_scale * _major_sd_multiplier``
+        and right-skewed Azzalini skew-normal noise (thin left tail, fat blow-up right tail).
+      - Calibrated between-round correlation ``tau_u(eff_n)`` and mild Laplace prior smoothing so
+        zero-hit MC longshots never trigger ``log(1e-6)`` blowups while preserving exact ``sum(p_dh)``.
+      - Optional ``field_size`` padding when callers only supply a partial Betfair runner subset
+        (prevents the partial-field probability inflation bug), and optional zero-leakage pre-R1
+        ``winner_fair_probs`` CRN fixed-point anchoring for derivative placement markets.
+    """
     cfg = state.config
     rng = np.random.default_rng(seed)
     tour_l = str(tour).lower()
-    n_pl = len(players)
-    if n_pl == 0 or top_k < 1:
+    n_req = len(players)
+    if n_req == 0 or top_k < 1:
         raise ValueError("players must be non-empty and top_k >= 1")
     ev_dt = pd.Timestamp(event_date).normalize() if event_date is not None else state.as_of_date
+    season = int(ev_dt.year)
 
-    mu = np.empty(n_pl, dtype=np.float64)
-    eff_n = np.empty(n_pl, dtype=np.float64)
-    log_gap = np.empty(n_pl, dtype=np.float64)
-    for i, pk in enumerate(players):
-        th, en, _ = state.expected_score_rel(pk, tour_l, course_name)
+    # Pad unpriced tail field players when a partial Betfair runner subset is passed with field_size
+    n_pad = max(0, int(field_size) - n_req) if field_size is not None else 0
+    sim_players = list(players) + [f"__unpriced_field_{j}__" for j in range(n_pad)]
+    n_pl = len(sim_players)
+
+    inferred_rounds, inferred_cut = infer_tournament_format(tour_l, event_name, n_pl, season)
+    nr = int(inferred_rounds if n_rounds is None else n_rounds)
+    if nr < 2:
+        raise ValueError("n_rounds must be >= 2")
+    cs: int | None = inferred_cut if cut_size == "auto" else (None if cut_size is None else int(cut_size))
+
+    mu = np.empty(n_pl, dtype=np.float32)
+    eff_n = np.empty(n_pl, dtype=np.float32)
+    log_gap = np.empty(n_pl, dtype=np.float32)
+    s12_tot = np.empty(n_pl, dtype=np.float32)
+    s34_tot = np.empty(n_pl, dtype=np.float32)
+
+    pc_sd = state.course_sd_eb.get(course_name or "", cfg.course_sd_prior)
+    m_mult = _major_sd_multiplier(cfg, event_name)
+    r34_rn = 3 if cs is not None else 1
+    df_fac = float(np.sqrt(cfg.df_single / (cfg.df_single - 2.0)))
+
+    for i, pk in enumerate(sim_players):
+        th, en, ps = state.expected_score_rel(pk, tour_l, course_name)
         mu[i] = th
         eff_n[i] = en
         log_gap[i] = np.log1p(state.gap_days(pk, ev_dt))
+        s12_tot[i] = _player_t_scale(cfg, tour_l, 1, course_par, pc_sd, ps, th, en, 0.0) * m_mult * df_fac
+        s34_tot[i] = _player_t_scale(cfg, tour_l, r34_rn, course_par, pc_sd, ps, th, en, 0.0) * m_mult * df_fac
 
-    mu_r12 = mu + 0.10 * (log_gap - cfg.ref_log_gap)
-    pc_sd = state.course_sd_eb.get(course_name or "", cfg.course_sd_prior)
-    sig_scale = 2.63 * np.exp(0.14 * (pc_sd - cfg.course_sd_prior))
-    tau_u = np.sqrt(0.35 ** 2 + (2.8 / np.sqrt(np.maximum(eff_n, 0.0) + 4.0)) ** 2)
+    tau_u = np.sqrt(
+        np.float32(cfg.sim_tau_base ** 2)
+        + np.float32(cfg.sim_tau_ep ** 2) / (np.maximum(eff_n, np.float32(0.0)) + np.float32(cfg.sim_tau_ep_k))
+    )
+    sd12 = np.sqrt(np.maximum(np.float32(1.5), s12_tot ** 2 - tau_u ** 2)) * np.float32(cfg.sim_sd_mult)
+    sd34 = np.sqrt(np.maximum(np.float32(1.5), s34_tot ** 2 - tau_u ** 2)) * np.float32(
+        cfg.sim_sd_mult * cfg.sim_r34_sd_mult
+    )
 
-    u = rng.normal(0.0, 1.0, size=(n_sim, n_pl)) * tau_u[None, :]
-    s12 = np.rint(
-        2.0 * (mu_r12[None, :] + u)
-        + stats.t.rvs(df=22, scale=sig_scale * np.sqrt(2.0), size=(n_sim, n_pl), random_state=rng)
-    )
-    if tour_l == "liv":
-        made = np.ones((n_sim, n_pl), dtype=bool)
-    else:
-        k_cut = min(65, n_pl)
-        cut_score = np.partition(s12, k_cut - 1, axis=1)[:, k_cut - 1]
-        made = s12 <= cut_score[:, None]
-    s34 = np.rint(
-        2.0 * (mu[None, :] + u)
-        + stats.t.rvs(df=22, scale=sig_scale * 0.94 * np.sqrt(2.0), size=(n_sim, n_pl), random_state=rng)
-    )
-    tot = np.where(made, s12 + s34, 999.0 + s12)
+    z_u = rng.standard_normal(size=(n_sim, n_pl), dtype=np.float32) * tau_u[None, :]
+    alpha = float(cfg.sim_skew_alpha)
+    e1 = _sample_skew_normal_f32(rng, (n_sim, n_pl), alpha) * sd12[None, :]
+    e2 = _sample_skew_normal_f32(rng, (n_sim, n_pl), alpha) * sd12[None, :]
+    e_rem = [_sample_skew_normal_f32(rng, (n_sim, n_pl), alpha) * sd34[None, :] for _ in range(nr - 2)]
+
+    def _run_sim(mu_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mu_r12 = mu_vec + np.float32(0.10) * (log_gap - np.float32(cfg.ref_log_gap))
+        s12 = np.rint(mu_r12[None, :] + z_u + e1) + np.rint(mu_r12[None, :] + z_u + e2)
+        if cs is None:
+            made_m = np.ones((n_sim, n_pl), dtype=bool)
+        else:
+            k_cut = min(cs, n_pl)
+            cut_score = np.partition(s12, k_cut - 1, axis=1)[:, k_cut - 1]
+            made_m = s12 <= cut_score[:, None]
+        rem_sum = np.zeros_like(s12)
+        for e_r in e_rem:
+            rem_sum += np.rint(mu_vec[None, :] + z_u + e_r)
+        tot_m = np.where(made_m, s12 + rem_sum, np.float32(999.0) + s12)
+        return tot_m, made_m
+
+    mu_use = mu.copy()
+    if winner_fair_probs and market_weight > 0.0:
+        canon_wp = {
+            canon_player_name(k): float(v)
+            for k, v in winner_fair_probs.items()
+            if np.isfinite(float(v)) and float(v) > 1e-4
+        }
+        idx_pr = [i for i, p in enumerate(sim_players) if canon_player_name(p) in canon_wp]
+        if len(idx_pr) >= 15:
+            ia = np.array(idx_pr, dtype=np.int64)
+            pt = np.array([canon_wp[canon_player_name(sim_players[i])] for i in idx_pr], dtype=np.float64)
+            mm = mu.copy()
+            for _ in range(7):
+                tt, _ = _run_sim(mm)
+                mn = tt.min(axis=1, keepdims=True)
+                wm = tt == mn
+                pw = (wm / wm.sum(axis=1, keepdims=True)).mean(axis=0)
+                um = np.ones(n_pl, dtype=bool)
+                um[ia] = False
+                ts = pt * max(0.5, 1.0 - float(pw[um].sum())) / max(1e-9, float(pt.sum()))
+                delta = np.clip(0.55 * (np.log(np.maximum(pw[ia], 0.5 / n_sim)) - np.log(ts)), -1.5, 1.5)
+                mm[ia] += delta.astype(np.float32)
+                mm[ia] -= np.float32(mm[ia].mean() - mu[ia].mean())
+            w_m = np.float32(np.clip(market_weight, 0.0, 1.0))
+            mu_use = (np.float32(1.0) - w_m) * mu + w_m * mm
+
+    tot, made = _run_sim(mu_use)
 
     eff_k = min(top_k, n_pl)
     if eff_k == 1:
@@ -471,15 +628,21 @@ def simulate_tournament_dh(
         tied = tot == k_val
         slots_left = np.maximum(0.0, float(eff_k) - strict.sum(axis=1, keepdims=True))
         n_tied = np.maximum(1.0, tied.sum(axis=1, keepdims=True))
-        share = strict.astype(float) + tied.astype(float) * np.minimum(1.0, slots_left / n_tied)
+        share = strict.astype(np.float64) + tied.astype(np.float64) * np.minimum(1.0, slots_left / n_tied)
 
-    p_dh = share.mean(axis=0)
+    p_raw = share.mean(axis=0)
+    lp = float(cfg.sim_mc_laplace_prior)
+    if lp > 0.0:
+        p_dh = (p_raw * float(n_sim) + lp * (float(eff_k) / float(n_pl))) / (float(n_sim) + lp)
+    else:
+        p_dh = p_raw
+
     return pd.DataFrame(
         {
             "player": players,
-            "sg_pred": np.round(-mu, 4),
-            "eff_n_slow": np.round(eff_n, 2),
-            "p_make_cut": np.round(made.mean(axis=0), 5),
-            "p_dh": np.round(p_dh, 6),
+            "sg_pred": np.round(-mu_use[:n_req].astype(np.float64), 4),
+            "eff_n_slow": np.round(eff_n[:n_req].astype(np.float64), 2),
+            "p_make_cut": np.round(made[:, :n_req].mean(axis=0), 5),
+            "p_dh": np.round(p_dh[:n_req], 6),
         }
     ).sort_values("p_dh", ascending=False).reset_index(drop=True)
