@@ -1,4 +1,4 @@
-# pinhighverse
+# pinhighverse <img src="man/figures/logo.png" align="right" height="139" alt="pinhigh hex logo" />
 
 Golf analytics, field-strength adjusted strokes-gained skill ratings, Major championship simulation, and historical broadcast golf swing computer-vision biomechanics (`1960–2025`: Persimmon/Balata → Titanium/Pro V1 → Modern Launch-Monitor Era).
 
