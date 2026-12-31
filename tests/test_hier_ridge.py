@@ -146,6 +146,49 @@ def test_twoball_symmetry_and_physics():
     assert abs(pm_ab[0] - pm_ba[2]) < 1e-12
     assert abs(pm_ab[1] - pm_ba[1]) < 1e-12
 
+    # Causal R1->R2 EB within-tournament update: swap-symmetric, active only on R2,
+    # and shifts low-eff_n rookies more strongly than established regulars.
+    r2_base = predict_twoball_3way(st, "pga_2", "pga_2", 2, course_name="CourseA")
+    r2_eb_ab = predict_twoball_3way(st, "pga_2", "pga_2", 2, course_name="CourseA", r1_res_a=-4.0, r1_res_b=2.0)
+    r2_eb_ba = predict_twoball_3way(st, "pga_2", "pga_2", 2, course_name="CourseA", r1_res_a=2.0, r1_res_b=-4.0)
+    assert r2_eb_ab[0] > r2_base[0] + 0.03
+    assert abs(r2_eb_ab[0] - r2_eb_ba[2]) < 1e-12
+    assert abs(r2_eb_ab[1] - r2_eb_ba[1]) < 1e-12
+    r1_ign = predict_twoball_3way(st, "pga_2", "pga_2", 1, course_name="CourseA", r1_res_a=-4.0, r1_res_b=2.0)
+    r3_ign = predict_twoball_3way(st, "pga_2", "pga_2", 3, course_name="CourseA", r1_res_a=-4.0, r1_res_b=2.0)
+    assert abs(r1_ign[0] - r1_ign[2]) < 1e-12
+    assert abs(r3_ign[0] - r3_ign[2]) < 1e-12
+    # Rookie (eff_n=0) updates strictly more than veteran (pga_2)
+    rk_eb = predict_twoball_3way(st, "new_rookie", "pga_2", 2, r1_res_a=-5.0, r1_res_b=0.0)
+    rk_no = predict_twoball_3way(st, "new_rookie", "pga_2", 2)
+    vt_eb = predict_twoball_3way(st, "pga_2", "new_rookie", 2, r1_res_a=-5.0, r1_res_b=0.0)
+    vt_no = predict_twoball_3way(st, "pga_2", "new_rookie", 2)
+    assert (rk_eb[0] - rk_no[0]) > (vt_eb[0] - vt_no[0])
+
+
+def test_ntw_4tour_bridge_ranking():
+    df = _synthetic_rounds()
+    # Add synthetic Korn Ferry (ntw) tour with a bridge player plus a strong vs weak rookie
+    rng = np.random.default_rng(19)
+    ntw_rows = []
+    ntw_skill = {"pga_4": 0.0, "ntw_star": -1.5, "ntw_weak": 1.8, "ntw_f0": 0.3, "ntw_f1": 0.8}
+    for w in range(6):
+        dt = (pd.Timestamp("2024-02-01") + pd.Timedelta(days=14 * w)).strftime("%Y-%m-%d")
+        for rn in (1, 2, 3, 4):
+            for p, sk in ntw_skill.items():
+                ntw_rows.append(
+                    {
+                        "tour": "ntw", "season": 2024, "event_id": f"N{w}", "event_name": f"KFT {w}",
+                        "course_name": "CourseN", "course_par": 71.0, "start_date": dt,
+                        "player_id": p, "player_name": p, "round_num": rn,
+                        "strokes": float(np.clip(np.rint(71.0 + sk + rng.normal(0, 2.0)), 58, 90)),
+                        "finish_pos": 10.0, "pos_txt": "T10", "made_cut": 1,
+                    }
+                )
+    st4 = fit_hier_ridge_snapshot(pd.concat([df, pd.DataFrame(ntw_rows)], ignore_index=True), "2024-06-01")
+    assert "ntw" in st4.tour_means
+    assert st4.theta_fast["ntw star"] < st4.theta_fast["ntw weak"] - 1.0
+
 
 def test_tournament_format_inference():
     assert infer_tournament_format("pga", "Masters Tournament", 89, 2025) == (4, 50)
