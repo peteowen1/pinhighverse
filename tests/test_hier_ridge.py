@@ -8,6 +8,7 @@ from pinhigh_py import (
     canon_player_name,
     clean_espn_rounds,
     fit_hier_ridge_snapshot,
+    infer_tournament_format,
     predict_twoball_3way,
     simulate_tournament_dh,
 )
@@ -84,6 +85,11 @@ def test_clean_and_canon_names():
     assert canon_player_name("Nicolai Højgaard") == "nicolai hojgaard"
     assert canon_player_name("JT Poston") == "j t poston"
     assert canon_player_name("Cameron Davis") == "cam davis"
+    assert canon_player_name("Samuel Stevens") == "sam stevens"
+    assert canon_player_name("Kris Ventura") == "kristoffer ventura"
+    assert canon_player_name("Richard Hoey") == "rico hoey"
+    assert canon_player_name("Matthias Schmid") == "matti schmid"
+    assert canon_player_name("Kyoung-Hoon Lee") == "k h lee"
 
 
 def test_strict_causality_future_mutation():
@@ -141,14 +147,49 @@ def test_twoball_symmetry_and_physics():
     assert abs(pm_ab[1] - pm_ba[1]) < 1e-12
 
 
+def test_tournament_format_inference():
+    assert infer_tournament_format("pga", "Masters Tournament", 89, 2025) == (4, 50)
+    assert infer_tournament_format("pga", "U.S. Open", 156, 2025) == (4, 60)
+    assert infer_tournament_format("pga", "PGA Championship", 156, 2025) == (4, 70)
+    assert infer_tournament_format("pga", "The Open", 156, 2025) == (4, 70)
+    assert infer_tournament_format("pga", "BMW PGA Championship", 138, 2025) == (4, 65)
+    assert infer_tournament_format("pga", "RBC Heritage", 72, 2025) == (4, None)
+    assert infer_tournament_format("pga", "Regular Open", 144, 2025) == (4, 65)
+    assert infer_tournament_format("liv", "LIV Golf Adelaide", 54, 2025) == (3, None)
+    assert infer_tournament_format("liv", "LIV Golf Adelaide", 57, 2026) == (4, None)
+
+
 def test_dead_heat_mc_invariants():
     st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")
     field = [f"pga_{i}" for i in range(8)] + [f"eur_{i}" for i in range(4)]
     w = simulate_tournament_dh(st, field, top_k=1, n_sim=2000, seed=11)
     assert abs(w["p_dh"].sum() - 1.0) < 1e-4
+    assert (w["p_dh"] > 0.0).all()
     t5 = simulate_tournament_dh(st, field, top_k=5, n_sim=2000, seed=11)
     assert abs(t5["p_dh"].sum() - 5.0) < 1e-3
     assert t5["p_dh"].between(0.0, 1.0).all()
+
+    # Partial-field padding reduces priced-runner mass below top_k (fixes partial-field inflation)
+    t5_pad = simulate_tournament_dh(st, field, top_k=5, n_sim=2000, seed=11, field_size=30)
+    assert len(t5_pad) == len(field)
+    assert t5_pad["p_dh"].sum() < 4.9
+
+    # LIV 3-round no-cut sets p_make_cut == 1.0 for every player
+    liv_t5 = simulate_tournament_dh(st, field, top_k=5, tour="liv", n_sim=1000, seed=11, event_date="2025-03-01")
+    assert (liv_t5["p_make_cut"] == 1.0).all()
+
+    # Pre-R1 WINNER CRN fixed-point anchoring boosts favorite Top 5 share cleanly
+    big_field = [f"pga_{i}" for i in range(8)] + [f"eur_{i}" for i in range(8)]
+    wp = {f"pga_{i}": 0.05 for i in range(8)}
+    wp.update({f"eur_{i}": 0.025 for i in range(8)})
+    wp["pga_7"] = 0.40  # give weakest synthetic player huge market-implied winner odds
+    t5_pure = simulate_tournament_dh(st, big_field, top_k=5, n_sim=2000, seed=11)
+    t5_anc = simulate_tournament_dh(
+        st, big_field, top_k=5, n_sim=2000, seed=11, winner_fair_probs=wp, market_weight=0.75
+    )
+    p7_pure = float(t5_pure.loc[t5_pure["player"] == "pga_7", "p_dh"].iloc[0])
+    p7_anc = float(t5_anc.loc[t5_anc["player"] == "pga_7", "p_dh"].iloc[0])
+    assert p7_anc > p7_pure + 0.10
 
 
 def test_real_espn_lake_e2e():
