@@ -1,3 +1,4 @@
+from itertools import permutations
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,9 @@ from pinhigh_py import (
     clean_espn_rounds,
     fit_hier_ridge_snapshot,
     infer_tournament_format,
+    invert_winner_odds_to_mu_crn,
+    load_rounds_with_ntw,
+    predict_threeball_dh,
     predict_twoball_3way,
     simulate_tournament_dh,
 )
@@ -233,6 +237,166 @@ def test_dead_heat_mc_invariants():
     p7_pure = float(t5_pure.loc[t5_pure["player"] == "pga_7", "p_dh"].iloc[0])
     p7_anc = float(t5_anc.loc[t5_anc["player"] == "pga_7", "p_dh"].iloc[0])
     assert p7_anc > p7_pure + 0.10
+
+
+def test_threeball_dh_symmetry_sum_and_physics():
+    st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")
+    trio = ("pga_0", "pga_3", "pga_7")
+    gaps = (7.0, 21.0, 45.0)
+    behs = (0.0, 4.0, 9.0)
+    r1_map = {"pga_0": 1.5, "pga_3": -3.5, "pga_7": 2.0}
+
+    # (a) Exact 6-permutation symmetry (< 1e-12) & (b) dead-heat win equity sums to 1.000000
+    for rn in (1, 2, 3, 4):
+        base = predict_threeball_dh(
+            st,
+            trio,
+            rn,
+            tour="pga",
+            course_name="CourseA",
+            gap_days=gaps,
+            behind_lead=behs,
+            r1_res_map=r1_map,
+            event_name="U.S. Open" if rn == 3 else "Regular PGA Event",
+        )
+        assert abs(sum(base) - 1.0) < 1e-12
+        assert all(0.0 < x < 1.0 for x in base)
+        for perm in permutations(range(3)):
+            p_perm = predict_threeball_dh(
+                st,
+                [trio[i] for i in perm],
+                rn,
+                tour="pga",
+                course_name="CourseA",
+                gap_days=[gaps[i] for i in perm],
+                behind_lead=[behs[i] for i in perm],
+                r1_res_map=r1_map,
+                event_name="U.S. Open" if rn == 3 else "Regular PGA Event",
+            )
+            assert abs(sum(p_perm) - 1.0) < 1e-12
+            reordered = tuple(p_perm[perm.index(i)] for i in range(3))
+            assert max(abs(base[i] - reordered[i]) for i in range(3)) < 1e-12
+
+    # (e) Skew-t favors stronger player monotonically (pga_0 < pga_3 < pga_7 in theta => p0 > p1 > p2)
+    p_mono = predict_threeball_dh(st, trio, 1, tour="pga", course_name="CourseA", gap_days=(14.0, 14.0, 14.0))
+    assert p_mono[0] > p_mono[1] > p_mono[2]
+
+    # Major rough/links SD multiplier (U.S. Open / The Open) compresses favorite edge toward 1/3
+    p_reg = predict_threeball_dh(st, trio, 1, tour="pga", course_name="CourseA", event_name="Regular PGA Event")
+    p_uso = predict_threeball_dh(st, trio, 1, tour="pga", course_name="CourseA", event_name="U.S. Open")
+    p_open = predict_threeball_dh(st, trio, 1, tour="pga", course_name="CourseA", event_name="The Open")
+    assert p_uso[0] < p_reg[0]
+    assert p_open[0] < p_reg[0]
+
+    # Input length validation
+    with pytest.raises(ValueError):
+        predict_threeball_dh(st, ["pga_0", "pga_1"], 1)
+
+
+def test_threeball_dh_r2_only_eb():
+    st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")
+    trio = ("pga_2", "pga_2", "pga_2")
+    r1_map = {"pga_2": 0.0}
+    # Distinct players for R2-only EB check
+    trio_d = ("pga_2", "pga_3", "pga_4")
+    r1_strong_mid = {"pga_2": 3.0, "pga_3": -5.0, "pga_4": 2.0}
+
+    # (c) R2-only EB moves R2 predictions cleanly
+    p_r2_no = predict_threeball_dh(st, trio_d, 2, tour="pga", course_name="CourseA")
+    p_r2_eb = predict_threeball_dh(st, trio_d, 2, tour="pga", course_name="CourseA", r1_res_map=r1_strong_mid)
+    assert p_r2_eb[1] > p_r2_no[1] + 0.02
+    assert p_r2_eb[0] < p_r2_no[0]
+
+    # Partial r1_res_map (only 2 of 3 players) is ignored to avoid partial-update bias
+    p_r2_part = predict_threeball_dh(
+        st, trio_d, 2, tour="pga", course_name="CourseA", r1_res_map={"pga_2": 3.0, "pga_3": -5.0}
+    )
+    assert max(abs(p_r2_part[i] - p_r2_no[i]) for i in range(3)) == 0.0
+
+    # R1, R3, and R4 MUST ignore r1_res_map completely (zero shift)
+    for rn in (1, 3, 4):
+        p_no = predict_threeball_dh(st, trio_d, rn, tour="pga", course_name="CourseA")
+        p_with = predict_threeball_dh(st, trio_d, rn, tour="pga", course_name="CourseA", r1_res_map=r1_strong_mid)
+        assert max(abs(p_with[i] - p_no[i]) for i in range(3)) == 0.0
+
+    # Rookie (eff_n=0) updates strictly more than veteran on R2
+    rk_no = predict_threeball_dh(st, ("new_rookie", "pga_2", "pga_3"), 2)
+    rk_eb = predict_threeball_dh(
+        st, ("new_rookie", "pga_2", "pga_3"), 2, r1_res_map={"new_rookie": -5.0, "pga_2": 0.0, "pga_3": 0.0}
+    )
+    vt_no = predict_threeball_dh(st, ("pga_2", "new_rookie", "pga_3"), 2)
+    vt_eb = predict_threeball_dh(
+        st, ("pga_2", "new_rookie", "pga_3"), 2, r1_res_map={"pga_2": -5.0, "new_rookie": 0.0, "pga_3": 0.0}
+    )
+    assert (rk_eb[0] - rk_no[0]) > (vt_eb[0] - vt_no[0])
+    assert abs(sum(predict_threeball_dh(st, trio, 2, r1_res_map=r1_map)) - 1.0) < 1e-12
+
+
+def test_threeball_dh_all3_priced_guard_and_crn_inversion():
+    st = fit_hier_ridge_snapshot(_synthetic_rounds(), "2024-06-01")
+    trio = ("pga_0", "pga_3", "pga_7")
+
+    # Full 16-player WINNER book giving weakest synthetic player (pga_7) massive market-implied winner odds
+    wp_full = {f"pga_{i}": 0.04 for i in range(8)}
+    wp_full.update({f"eur_{i}": 0.03 for i in range(8)})
+    wp_full["pga_7"] = 0.44
+
+    # (d) Partial winner_fair_probs (only 2 of 3 priced, even with >=15 total players!) MUST be ignored
+    wp_partial = dict(wp_full)
+    del wp_partial["pga_3"]
+    assert len(wp_partial) == 15
+    p_pure = predict_threeball_dh(st, trio, 1, tour="pga", course_name="CourseA")
+    p_part_crn = predict_threeball_dh(
+        st, trio, 1, tour="pga", course_name="CourseA", winner_fair_probs=wp_partial, market_weight=0.50
+    )
+    p_part_lin = predict_threeball_dh(
+        st,
+        trio,
+        1,
+        tour="pga",
+        course_name="CourseA",
+        winner_fair_probs=wp_partial,
+        market_weight=0.50,
+        anchor_method="linear",
+    )
+    assert max(abs(p_part_crn[i] - p_pure[i]) for i in range(3)) == 0.0
+    assert max(abs(p_part_lin[i] - p_pure[i]) for i in range(3)) == 0.0
+
+    # Partial precomputed market_mu (2 of 3 present) MUST also be ignored
+    p_part_mu = predict_threeball_dh(
+        st, trio, 1, tour="pga", course_name="CourseA", market_mu={"pga_0": -1.0, "pga_7": -3.0}, market_weight=0.50
+    )
+    assert max(abs(p_part_mu[i] - p_pure[i]) for i in range(3)) == 0.0
+
+    # Full all-3-priced CRN inversion boosts pga_7 strongly and stays exact 6-permutation symmetric (< 1e-12)
+    crn_mu = invert_winner_odds_to_mu_crn(st, wp_full, tour="pga", course_name="CourseA", n_sim=2000, seed=42)
+    assert len(crn_mu) == 16
+    assert crn_mu["pga 7"] < crn_mu["pga 0"]
+    p_anc = predict_threeball_dh(
+        st,
+        trio,
+        1,
+        tour="pga",
+        course_name="CourseA",
+        winner_fair_probs=wp_full,
+        market_weight=0.50,
+        crn_n_sim=2000,
+    )
+    assert abs(sum(p_anc) - 1.0) < 1e-12
+    assert p_anc[2] > p_pure[2] + 0.15
+    for perm in permutations(range(3)):
+        p_perm = predict_threeball_dh(
+            st,
+            [trio[i] for i in perm],
+            1,
+            tour="pga",
+            course_name="CourseA",
+            winner_fair_probs=wp_full,
+            market_weight=0.50,
+            crn_n_sim=2000,
+        )
+        reordered = tuple(p_perm[perm.index(i)] for i in range(3))
+        assert max(abs(p_anc[i] - reordered[i]) for i in range(3)) < 1e-12
 
 
 def test_real_espn_lake_e2e():

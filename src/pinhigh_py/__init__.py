@@ -7,6 +7,9 @@ from .hier_ridge import (
     fit_hier_ridge_snapshot,
     infer_tournament_format,
     invert_winner_odds_to_mu,
+    invert_winner_odds_to_mu_crn,
+    load_rounds_with_ntw,
+    predict_threeball_dh,
     predict_twoball_3way,
     simulate_tournament_dh,
 )
@@ -24,6 +27,9 @@ __all__ = [
     "fit_hier_ridge_snapshot",
     "infer_tournament_format",
     "invert_winner_odds_to_mu",
+    "invert_winner_odds_to_mu_crn",
+    "load_rounds_with_ntw",
+    "predict_threeball_dh",
     "predict_twoball_3way",
     "simulate_tournament_dh",
 ]
