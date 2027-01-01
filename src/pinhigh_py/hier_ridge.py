@@ -1,12 +1,14 @@
-"""Two-scale hierarchical cross-tour Ridge golf ratings & heteroscedastic Student-t 2-ball / dead-heat simulator.
+"""Two-scale hierarchical cross-tour Ridge golf ratings & heteroscedastic Student-t / Skew-t 2-ball, 3-ball & dead-heat simulator.
 
-Strictly causal (``start_date < as_of_date``) with zero market-odds inputs. All default
+Strictly causal (``start_date < as_of_date``) with zero market-odds inputs by default. All default
 hyperparameters and variance weights were fitted strictly on pre-holdout ``2022-2024``
-ESPN PGA / DP World Tour / LIV rounds (zero ``2025-2026`` Betfair peeking).
+ESPN PGA / DP World Tour / LIV / Korn Ferry rounds (zero ``2025-2026`` Betfair peeking).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 import re
 import unicodedata
 
@@ -486,6 +488,276 @@ def predict_twoball_3way(
     arr = np.clip(np.array([p_a, p_t, p_b], dtype=np.float64), 1e-6, 1.0)
     arr /= arr.sum()
     return float(arr[0]), float(arr[1]), float(arr[2])
+
+
+_THREEBALL_PERMS: tuple[tuple[int, int, int], ...] = (
+    (0, 1, 2),
+    (0, 2, 1),
+    (1, 0, 2),
+    (1, 2, 0),
+    (2, 0, 1),
+    (2, 1, 0),
+)
+
+
+@lru_cache(maxsize=16)
+def _threeball_crn_tables(
+    n_base: int,
+    seed: int,
+    skew_alpha: float,
+    t_df: float | None,
+    df_single: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build cached 6-permutation CRN noise and U(-0.5, 0.5) phase tables for exact 3-ball symmetry."""
+    if n_base < 1:
+        raise ValueError("n_base must be >= 1")
+    rng = np.random.default_rng(seed)
+    if abs(skew_alpha) < 1e-6:
+        df_use = float(t_df if (t_df is not None and t_df > 2.5) else df_single)
+        z0 = stats.t.rvs(df=df_use, size=(n_base, 3), random_state=rng).astype(np.float64)
+        var_fac = 1.0
+    else:
+        z0 = _sample_skew_normal_f32(rng, (n_base, 3), float(skew_alpha), t_df=t_df).astype(np.float64)
+        df_ref = float(t_df if (t_df is not None and t_df > 2.5) else df_single)
+        var_fac = float(np.sqrt(df_ref / (df_ref - 2.0)))
+    z_sym = np.concatenate([z0[:, p] for p in _THREEBALL_PERMS], axis=0) * var_fac
+    u0 = rng.uniform(-0.5, 0.5, size=(n_base, 1))
+    u_phase = np.tile(u0, (6, 1))
+    z_sym.setflags(write=False)
+    u_phase.setflags(write=False)
+    return z_sym, u_phase
+
+
+def invert_winner_odds_to_mu_crn(
+    state: HierRidgeState,
+    winner_fair_probs: Mapping[str, float],
+    tour: str = "pga",
+    course_name: str | None = None,
+    *,
+    field_players: Sequence[str] | None = None,
+    course_par: float = 72.0,
+    event_name: str | None = None,
+    event_date: str | pd.Timestamp | None = None,
+    n_sim: int = 6000,
+    seed: int = 42,
+    min_players: int = 15,
+) -> dict[str, float]:
+    """Invert pre-Round-1 Betfair WINNER fair probabilities via exact CRN tournament fixed-point.
+
+    Uses ``simulate_tournament_dh(..., top_k=1, market_weight=1.0)`` over a canonically sorted
+    field so inverted skill offsets ``mu_mkt = -sg_pred`` are deterministic, order-invariant,
+    and returned strictly for players actually priced in ``winner_fair_probs``.
+    """
+    canon_probs: dict[str, float] = {}
+    for k, v in (winner_fair_probs or {}).items():
+        try:
+            vf = float(v)
+        except Exception:
+            continue
+        if np.isfinite(vf) and vf > 1e-4:
+            canon_probs[canon_player_name(k)] = vf
+    if len(canon_probs) < max(int(min_players), 15):
+        return {}
+
+    sim_set = set(canon_probs.keys())
+    if field_players is not None:
+        sim_set.update(canon_player_name(p) for p in field_players)
+    sim_players = sorted(sim_set)
+
+    sim_df = simulate_tournament_dh(
+        state,
+        sim_players,
+        top_k=1,
+        tour=str(tour).lower(),
+        course_name=course_name,
+        n_sim=int(n_sim),
+        seed=int(seed),
+        event_date=event_date,
+        course_par=float(course_par),
+        event_name=event_name,
+        winner_fair_probs=canon_probs,
+        market_weight=1.0,
+    )
+    return {
+        str(r.player): float(-r.sg_pred)
+        for r in sim_df.itertuples(index=False)
+        if str(r.player) in canon_probs
+    }
+
+
+def predict_threeball_dh(
+    state: HierRidgeState,
+    players: Sequence[str],
+    round_num: int,
+    tour: str = "pga",
+    course_name: str | None = None,
+    course_par: float = 72.0,
+    gap_days: Sequence[float | None] | None = None,
+    behind_lead: Sequence[float] | None = None,
+    event_date: str | pd.Timestamp | None = None,
+    event_name: str | None = None,
+    r1_res_map: Mapping[str, float] | None = None,
+    winner_fair_probs: Mapping[str, float] | None = None,
+    market_mu: Mapping[str, float] | None = None,
+    market_weight: float = 0.50,
+    *,
+    field_players: Sequence[str] | None = None,
+    anchor_method: str = "crn",
+    n_base: int = 2500,
+    seed: int = 2026,
+    crn_n_sim: int = 6000,
+    crn_seed: int = 42,
+) -> tuple[float, float, float]:
+    """Return exact 6-permutation symmetric Betfair dead-heat win equities ``(p0, p1, p2)`` for a 3-ball.
+
+    Implements Wave 5 verified Golf 3-ball physics (strictly tuned pre-2025, locked on 2025-2026):
+      - 4-tour causal state (PGA / DPWT / LIV / Korn Ferry ``ntw`` bridge via ``load_rounds_with_ntw``).
+      - Exact CRN fixed-point pre-R1 ``WINNER`` anchoring (``anchor_method="crn"``, or ``"linear"``
+        via ``invert_winner_odds_to_mu``, or precomputed ``market_mu``) with a strict **all-3-priced
+        guard** so partial 1-of-3 or 2-of-3 market coverage never corrupts relative 3-ball means.
+      - R2-only causal Empirical Bayes residual updating (active ONLY when ``round_num == 2`` and all
+        3 golfers have finite completed R1 residuals in ``r1_res_map``; strictly ignored on R1/R3/R4).
+      - Heteroscedastic per-player scale with Major brutal-rough / links-wind SD multiplier
+        (U.S. Open / The Open) and wave correlation ``rho_wave`` (default ``0.05``).
+      - Right-skewed Skew-t round shocks (default ``sim_skew_alpha=1.5``, ``sim_t_df=14.0``),
+        translation-invariant ``U(-0.5, 0.5)`` integer stroke rounding, and exact 6-permutation CRN
+        guaranteeing ``max_err < 1e-12`` across all 6 player permutations and ``sum(p) == 1.0``.
+    """
+    if len(players) != 3:
+        raise ValueError(f"predict_threeball_dh requires exactly 3 players, got {len(players)}")
+    if gap_days is not None and len(gap_days) != 3:
+        raise ValueError(f"gap_days must have length 3 when provided, got {len(gap_days)}")
+    if behind_lead is not None and len(behind_lead) != 3:
+        raise ValueError(f"behind_lead must have length 3 when provided, got {len(behind_lead)}")
+
+    cfg = state.config
+    tour_l = str(tour).lower()
+    rn = int(round_num)
+    ev_dt = pd.Timestamp(event_date).normalize() if event_date is not None else state.as_of_date
+    pkeys = [canon_player_name(p) for p in players]
+
+    th_model: list[float] = []
+    ens: list[float] = []
+    psds: list[float] = []
+    for p in players:
+        th, en, psd = state.expected_score_rel(p, tour_l, course_name)
+        th_model.append(th)
+        ens.append(en)
+        psds.append(psd)
+
+    # Resolve optional pre-R1 WINNER anchor under strict all-3-priced guard
+    mkt_mu: dict[str, float] = {}
+    if market_weight > 0.0:
+        if market_mu is not None:
+            for k, v in market_mu.items():
+                try:
+                    vf = float(v)
+                except Exception:
+                    continue
+                if np.isfinite(vf):
+                    mkt_mu[canon_player_name(k)] = vf
+        elif winner_fair_probs:
+            canon_wp: dict[str, float] = {}
+            for k, v in winner_fair_probs.items():
+                try:
+                    vf = float(v)
+                except Exception:
+                    continue
+                if np.isfinite(vf) and vf > 1e-4:
+                    canon_wp[canon_player_name(k)] = vf
+            # All-3-priced guard BEFORE running CRN fixed-point inversion
+            if all(pk in canon_wp for pk in pkeys):
+                method = str(anchor_method).lower()
+                if method == "crn":
+                    mkt_mu = invert_winner_odds_to_mu_crn(
+                        state,
+                        canon_wp,
+                        tour=tour_l,
+                        course_name=course_name,
+                        field_players=field_players,
+                        course_par=course_par,
+                        event_name=event_name,
+                        event_date=ev_dt,
+                        n_sim=crn_n_sim,
+                        seed=crn_seed,
+                    )
+                elif method == "linear":
+                    mkt_mu = invert_winner_odds_to_mu(
+                        state,
+                        canon_wp,
+                        tour=tour_l,
+                        course_name=course_name,
+                    )
+                else:
+                    raise ValueError(f"Unsupported anchor_method={anchor_method!r}; expected 'crn' or 'linear'")
+
+    if mkt_mu and market_weight > 0.0 and all(pk in mkt_mu for pk in pkeys):
+        w_m = float(np.clip(market_weight, 0.0, 1.0))
+        th_use = [(1.0 - w_m) * th_model[i] + w_m * float(mkt_mu[pkeys[i]]) for i in range(3)]
+    else:
+        th_use = list(th_model)
+
+    # Strictly R2-only causal Empirical Bayes residual update (never R3/R4!)
+    th_sig = list(th_model)
+    if rn == 2 and r1_res_map:
+        canon_r1: dict[str, float] = {}
+        for k, v in r1_res_map.items():
+            if v is None:
+                continue
+            try:
+                vf = float(v)
+            except Exception:
+                continue
+            if np.isfinite(vf):
+                canon_r1[canon_player_name(k)] = vf
+        if all(pk in canon_r1 for pk in pkeys):
+            for i in range(3):
+                tau2 = cfg.eb_r2_tau_base ** 2 + (cfg.eb_r2_tau_ep ** 2) / (
+                    max(ens[i], 0.0) + cfg.eb_r2_tau_ep_k
+                )
+                w_eb = tau2 / (tau2 + cfg.eb_r2_rd_var)
+                eb_adj = w_eb * canon_r1[pkeys[i]]
+                th_use[i] += eb_adj
+                th_sig[i] += eb_adj
+
+    gaps = [
+        state.gap_days(players[i], ev_dt)
+        if (gap_days is None or gap_days[i] is None)
+        else float(np.clip(float(gap_days[i]), 0.0, 120.0))
+        for i in range(3)
+    ]
+    behs = [0.0, 0.0, 0.0] if behind_lead is None else [float(behind_lead[i]) for i in range(3)]
+
+    pc_sd = state.course_sd_eb.get(course_name or "", cfg.course_sd_prior)
+    m_mult = _major_sd_multiplier(cfg, event_name)
+    slope = cfg.slope_by_round.get(rn, 1.0)
+    gap_coef = cfg.gap_by_round.get(rn, 0.0)
+
+    mus = np.empty(3, dtype=np.float64)
+    sigs = np.empty(3, dtype=np.float64)
+    for i in range(3):
+        mus[i] = slope * th_use[i] + gap_coef * np.log1p(gaps[i])
+        sigs[i] = (
+            _player_t_scale(cfg, tour_l, rn, course_par, pc_sd, psds[i], th_sig[i], ens[i], behs[i]) * m_mult
+        )
+
+    z_sym, u_phase = _threeball_crn_tables(
+        n_base=int(n_base),
+        seed=int(seed),
+        skew_alpha=float(cfg.sim_skew_alpha),
+        t_df=None if cfg.sim_t_df is None else float(cfg.sim_t_df),
+        df_single=float(cfg.df_single),
+    )
+    ind_s = sigs * np.sqrt(max(0.01, 1.0 - float(cfg.rho_wave)))
+    # Sort before mean so centering is bit-for-bit identical across all 6 player permutations
+    m_c = mus - float(np.sort(mus).mean())
+    sc = np.rint(m_c[None, :] + ind_s[None, :] * z_sym + u_phase)
+    mn = sc.min(axis=1, keepdims=True)
+    wm = (sc == mn).astype(np.float64)
+    p = (wm / wm.sum(axis=1, keepdims=True)).mean(axis=0)
+    p = np.clip(p, 1e-5, 1.0 - 1e-5)
+    p /= float(np.sort(p).sum())
+    return float(p[0]), float(p[1]), float(p[2])
 
 
 def infer_tournament_format(
